@@ -1,0 +1,350 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace FastTabCloser
+{
+    public partial class Form1 : Form
+    {
+        // --- Win32 API 声明 ---
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        // --- 常量定义 ---
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_SYSKEYDOWN = 0x0104;
+        private const byte VK_CONTROL = 0x11;
+        private const byte VK_W = 0x57;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+        private LowLevelKeyboardProc _proc;
+        private IntPtr _hookID = IntPtr.Zero;
+
+        // --- UI 控件 ---
+        private ComboBox cmbKeys;
+        private Button btnSave;
+        private Label lblTip;
+
+        // --- 新增：吸附功能所需变量 ---
+        private Timer dockTimer;             // 用于监听鼠标并控制动画的定时器
+        private bool isDockEnabled = false;  // 是否开启吸附模式（点击保存后开启）
+        private const int SLIVER = 20;        // 隐藏时留在屏幕上的像素宽度（只露出5个像素）
+
+        // --- 业务变量 ---
+        private Keys targetKey = Keys.None; // 当前绑定的硬件键码
+        private HashSet<string> targetBrowsers = new HashSet<string> { "chrome", "msedge", "firefox" };
+
+        // 内部类：用于在 ComboBox 中完美绑定键名和键值
+        public class KeyItem
+        {
+            public string DisplayName { get; set; }
+            public Keys KeyValue { get; set; }
+
+            public KeyItem(string name, Keys value)
+            {
+                DisplayName = name;
+                KeyValue = value;
+            }
+
+            public override string ToString()
+            {
+                return DisplayName; // 决定在下拉框里显示的文字
+            }
+        }
+
+        public Form1()
+        {
+            InitializeComponentCustom();
+            _proc = HookCallback;
+        }
+
+        // 动态初始化界面（高宽很小，永远置顶）
+        private void InitializeComponentCustom()
+        {
+            this.cmbKeys = new ComboBox();
+            this.btnSave = new Button();
+            this.lblTip = new Label();
+
+            // Form 窗体设置
+            this.Text = "一键关窗器";
+            this.Size = new System.Drawing.Size(240, 140);
+            this.FormBorderStyle = FormBorderStyle.FixedToolWindow; // 细边框，禁止调整大小
+            this.TopMost = true;                                    // 永远置顶
+            this.StartPosition = FormStartPosition.CenterScreen;
+            this.ShowInTaskbar = false;
+
+            // 提示标签
+            this.lblTip.Text = "关窗快捷键:";
+            this.lblTip.Location = new System.Drawing.Point(12, 9);
+            this.lblTip.Size = new System.Drawing.Size(200, 15);
+
+            // 下拉选择框
+            this.cmbKeys.Location = new System.Drawing.Point(12, 30);
+            this.cmbKeys.Size = new System.Drawing.Size(200, 25);
+            this.cmbKeys.DropDownStyle = ComboBoxStyle.DropDownList;
+            this.cmbKeys.DropDownHeight = 300; // 让下拉列表高度大一点，方便滚轮翻找104键
+
+            // 载入完整的标准 104 键位映射
+            PopulateStandard104Keys();
+
+            // 确定保存按钮
+            this.btnSave.Text = "保存并启用";
+            this.btnSave.Location = new System.Drawing.Point(12, 62);
+            this.btnSave.Size = new System.Drawing.Size(200, 30);
+            this.btnSave.Click += BtnSave_Click;
+
+            // 添加控件
+            this.Controls.Add(this.lblTip);
+            this.Controls.Add(this.cmbKeys);
+            this.Controls.Add(this.btnSave);
+
+            this.FormClosing += Form1_FormClosing;
+
+            // 【新增】初始化吸附定时器
+            this.dockTimer = new Timer();
+            this.dockTimer.Interval = 20; // 每 20 毫秒刷新一次，保证滑动动画平滑
+            this.dockTimer.Tick += DockTimer_Tick;
+        }
+
+        // 核心：精准手动构建标准 104 键盘的全部硬件键位
+        private void PopulateStandard104Keys()
+        {
+            var keyList = new List<KeyItem>();
+
+            // 1. 功能键区 (12个)
+            for (int i = 1; i <= 12; i++)
+                keyList.Add(new KeyItem($"功能键 F{i}", Keys.F1 + (i - 1)));
+
+            // 2. 主键盘控制键 (9个)
+            keyList.Add(new KeyItem("Esc (退出)", Keys.Escape));
+            keyList.Add(new KeyItem("Tab (制表键)", Keys.Tab));
+            keyList.Add(new KeyItem("Caps Lock (大写锁定)", Keys.Capital));
+            keyList.Add(new KeyItem("Enter (回车)", Keys.Enter));
+            keyList.Add(new KeyItem("Space (空格键)", Keys.Space));
+            keyList.Add(new KeyItem("Backspace (退格键)", Keys.Back));
+            keyList.Add(new KeyItem("Print Screen (印屏)", Keys.PrintScreen));
+            keyList.Add(new KeyItem("Scroll Lock (滚动锁定)", Keys.Scroll));
+            keyList.Add(new KeyItem("Pause / Break (暂停)", Keys.Pause));
+
+            // 3. 主键盘数字键区 (10个)
+            for (int i = 0; i <= 9; i++)
+                keyList.Add(new KeyItem($"数字键 {i}", Keys.D0 + i));
+
+            // 4. 主键盘字母键区 (26个)
+            for (char c = 'A'; c <= 'Z'; c++)
+                keyList.Add(new KeyItem($"字母键 {c}", (Keys)c));
+
+            // 5. 主键盘标点符号键 (11个)
+            keyList.Add(new KeyItem("波浪号 (~ `)", Keys.Oemtilde));
+            keyList.Add(new KeyItem("减号 (- _)", Keys.OemMinus));
+            keyList.Add(new KeyItem("加号 (= +)", Keys.Oemplus));
+            keyList.Add(new KeyItem("左中括号 ([ {)", Keys.OemOpenBrackets));
+            keyList.Add(new KeyItem("右中括号 (] })", Keys.Oem6));
+            keyList.Add(new KeyItem("反斜杠 (\\ |)", Keys.Oem5));
+            keyList.Add(new KeyItem("分号 (; :)", Keys.Oem1));
+            keyList.Add(new KeyItem("单引号 (' \")", Keys.Oem7));
+            keyList.Add(new KeyItem("逗号 (, <)", Keys.Oemcomma));
+            keyList.Add(new KeyItem("句号 (. >)", Keys.OemPeriod));
+            keyList.Add(new KeyItem("斜杠 (/ ?)", Keys.OemQuestion));
+
+            // 6. 系统修饰键 (9个)
+            keyList.Add(new KeyItem("左 Shift", Keys.LShiftKey));
+            keyList.Add(new KeyItem("右 Shift", Keys.RShiftKey));
+            keyList.Add(new KeyItem("左 Ctrl", Keys.LControlKey));
+            keyList.Add(new KeyItem("右 Ctrl", Keys.RControlKey));
+            keyList.Add(new KeyItem("左 Alt", Keys.LMenu));
+            keyList.Add(new KeyItem("右 Alt", Keys.RMenu));
+            keyList.Add(new KeyItem("左 Win", Keys.LWin));
+            keyList.Add(new KeyItem("右 Win", Keys.RWin));
+            keyList.Add(new KeyItem("Menu键 (菜单键)", Keys.Apps));
+
+            // 7. 独立编辑与方向键区 (10个)
+            keyList.Add(new KeyItem("Insert (插入)", Keys.Insert));
+            keyList.Add(new KeyItem("Delete (删除)", Keys.Delete));
+            keyList.Add(new KeyItem("Home (原位)", Keys.Home));
+            keyList.Add(new KeyItem("End (结尾)", Keys.End));
+            keyList.Add(new KeyItem("Page Up (上翻页)", Keys.Prior));
+            keyList.Add(new KeyItem("Page Down (下翻页)", Keys.Next));
+            keyList.Add(new KeyItem("方向键 ↑", Keys.Up));
+            keyList.Add(new KeyItem("方向键 ↓", Keys.Down));
+            keyList.Add(new KeyItem("方向键 ←", Keys.Left));
+            keyList.Add(new KeyItem("方向键 →", Keys.Right));
+
+            // 8. 右侧小键盘区 (17个)
+            keyList.Add(new KeyItem("小键盘 NumLock", Keys.NumLock));
+            keyList.Add(new KeyItem("小键盘 / (除号)", Keys.Divide));
+            keyList.Add(new KeyItem("小键盘 * (乘号)", Keys.Multiply));
+            keyList.Add(new KeyItem("小键盘 - (减号)", Keys.Subtract));
+            keyList.Add(new KeyItem("小键盘 + (加号)", Keys.Add));
+            keyList.Add(new KeyItem("小键盘 . (点/Del)", Keys.Decimal));
+            for (int i = 0; i <= 9; i++)
+                keyList.Add(new KeyItem($"小键盘 {i}", Keys.NumPad0 + i));
+
+            // 把总计104个键位推入 ComboBox 容器
+            foreach (var item in keyList)
+            {
+                cmbKeys.Items.Add(item);
+
+                // 【新增判断】如果碰到波浪号的键码，就直接让它处于选中状态
+                if (item.KeyValue == Keys.Oemtilde)
+                {
+                    cmbKeys.SelectedItem = item;
+                }
+            }
+
+            // 默认选中第一个(F1)
+            //if (cmbKeys.Items.Count > 0) cmbKeys.SelectedIndex = 0;
+        }
+
+        // 点击保存触发
+        private void BtnSave_Click(object sender, EventArgs e)
+        {
+            KeyItem selectedItem = cmbKeys.SelectedItem as KeyItem;
+            if (selectedItem == null) return;
+
+            // 设置底层生效的目标硬件键值
+            targetKey = selectedItem.KeyValue;
+
+            // 卸载旧钩子并挂载新钩子
+            if (_hookID != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_hookID);
+            }
+            _hookID = SetHook(_proc);
+
+            MessageBox.Show($"保存成功！已完美监控 104 键中的：\n[{selectedItem.DisplayName}]\n\n现在打开 Edge、Chrome、Firefox 等浏览器试试吧！", "通知", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+            // 【新增】点击保存后，计算屏幕左侧中间位置，并开启吸附
+            int screenHeight = Screen.PrimaryScreen.WorkingArea.Height;
+            this.Top = (screenHeight - this.Height) / 2; // 居中于屏幕Y轴
+
+            this.isDockEnabled = true;
+            this.dockTimer.Start(); // 启动定时器监控
+
+        }
+
+        // 【新增】处理窗体平滑展开/收起的定时器事件
+        private void DockTimer_Tick(object sender, EventArgs e)
+        {
+            if (!isDockEnabled) return;
+
+            // 获取当前鼠标在屏幕上的绝对坐标
+            System.Drawing.Point mousePos = Cursor.Position;
+
+            // 判断鼠标是否碰到了窗体（包括露出的那一小条边缘）
+            // 或者鼠标已经贴在屏幕最左侧（X=0），且在窗体的上下高度范围内
+            bool mouseNearForm = this.Bounds.Contains(mousePos) ||
+                                 (mousePos.X <= SLIVER && mousePos.Y >= this.Top && mousePos.Y <= this.Bottom);
+
+            int hiddenLeft = SLIVER - this.Width; // 隐藏状态下的 X 坐标
+            int targetLeft = mouseNearForm ? 0 : hiddenLeft; // 目标位置：展开为0，收起为hiddenLeft
+
+            // 动画逻辑：让窗体平滑地往目标 X 坐标靠拢
+            if (this.Left < targetLeft)
+            {
+                this.Left = Math.Min(this.Left + 25, targetLeft); // 以每次25像素的速度向右展开
+            }
+            else if (this.Left > targetLeft)
+            {
+                this.Left = Math.Max(this.Left - 25, targetLeft); // 以每次25像素的速度向左吸附隐藏
+            }
+        }
+
+
+        // 注册全局底层钩子
+        private IntPtr SetHook(LowLevelKeyboardProc proc)
+        {
+            using (Process curProcess = Process.GetCurrentProcess())
+            using (ProcessModule curModule = curProcess.MainModule)
+            {
+                return SetWindowsHookEx(WH_KEYBOARD_LL, proc, hMod: curModule.BaseAddress, dwThreadId: 0);
+            }
+        }
+
+        // 全局键盘拦截回调
+        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
+            {
+                int vkCode = Marshal.ReadInt32(lParam);
+                Keys pressedKey = (Keys)vkCode;
+
+                // 判断是否碰到了设定的 104 按键之一
+                if (pressedKey == targetKey && targetKey != Keys.None)
+                {
+                    string activeProcess = GetActiveProcessName();
+
+                    // 只在三大浏览器前台工作时执行拦截
+                    if (targetBrowsers.Contains(activeProcess))
+                    {
+                        this.BeginInvoke(new Action(() =>
+                        {
+                            SimulateCtrlW(); // 异步模拟发送 Ctrl + W 关标签
+                        }));
+
+                        return (IntPtr)1; // 返回 1 表示切断原系统事件（吞掉按键）
+                    }
+                }
+            }
+            return CallNextHookEx(_hookID, nCode, wParam, lParam);
+        }
+
+        // 获取前台激活进程的底层名称
+        private string GetActiveProcessName()
+        {
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return string.Empty;
+
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            try
+            {
+                using (Process proc = Process.GetProcessById((int)pid))
+                {
+                    return proc.ProcessName.ToLower();
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        // 利用 win32 API 发送硬件级闭合组合键
+        private void SimulateCtrlW()
+        {
+            keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_W, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_W, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        // 安全注销
+        private void Form1_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (_hookID != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_hookID);
+            }
+        }
+    }
+}

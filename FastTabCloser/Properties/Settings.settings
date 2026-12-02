@@ -1,0 +1,27 @@
+﻿<?xml version='1.0' encoding='utf-8'?>
+<SettingsFile xmlns="http://schemas.microsoft.com/VisualStudio/2004/01/settings" CurrentProfile="(Default)" GeneratedClassNamespace="FastTabCloser.Properties" GeneratedClassName="Settings">
+  <Profiles />
+  <Settings>
+    <Setting Name="autostart" Type="System.String" Scope="User">
+      <Value Profile="(Default)">1</Value>
+    </Setting>
+    <Setting Name="processname" Type="System.String" Scope="User">
+      <Value Profile="(Default)">chrome
+msedge
+firefox
+explorer
+weixin
+wechatappex
+qq
+qqex
+code
+winword
+excel
+powerpnt
+visio</Value>
+    </Setting>
+    <Setting Name="LANG" Type="System.String" Scope="User">
+      <Value Profile="(Default)">chs</Value>
+    </Setting>
+  </Settings>
+</SettingsFile>
